@@ -36,6 +36,28 @@ class RunResponse(BaseModel):
     execution_order: list[str]
 
 
+class BudgetResponse(BaseModel):
+    month_utc: str
+    currency: Literal["USD"]
+    cap_usd: str
+    spent_usd: str
+    reserved_usd: str
+    remaining_usd: str
+    alert: Literal["OK", "NEAR_LIMIT", "BLOCKED"]
+
+
+class RunCostResponse(BaseModel):
+    run_id: str
+    month_utc: str
+    currency: Literal["USD"]
+    model: str
+    status: Literal["RESERVED", "UNCERTAIN", "SETTLED", "RECONCILED"]
+    reserved_usd: str
+    charged_usd: str | None
+    input_tokens: int | None
+    output_tokens: int | None
+
+
 class RunProgressResponse(BaseModel):
     """Metadata-only progress; never expose request or checkpoint payloads."""
 
@@ -66,7 +88,8 @@ def _serialize(result: SchedulerResult) -> RunResponse:
 
 def create_app(*, runner: Any, repository: Any, api_key: str,
                resume_runner: Any | None = None,
-               progress_reader: Any | None = None) -> FastAPI:
+               progress_reader: Any | None = None,
+               cost_reader: Any | None = None) -> FastAPI:
     """Create an API with injected synchronous runner and persistent repository.
 
     Pass RecordingScheduler for durable POST results. Never expose without HTTPS.
@@ -82,6 +105,12 @@ def create_app(*, runner: Any, repository: Any, api_key: str,
         raise TypeError("resume_runner must expose resume(run_id)")
     if progress_reader is not None and not callable(getattr(progress_reader, "get_progress", None)):
         raise TypeError("progress_reader must expose get_progress(run_id)")
+
+    if cost_reader is not None and (
+        not callable(getattr(cost_reader, "get_budget", None))
+        or not callable(getattr(cost_reader, "get_run_cost", None))
+    ):
+        raise TypeError("cost_reader requires get_budget() and get_run_cost(run_id)")
 
     app = FastAPI(title="RADICH Core API", version="0.1.0")
 
@@ -135,6 +164,32 @@ def create_app(*, runner: Any, repository: Any, api_key: str,
                 raise
             except Exception as exc:
                 raise HTTPException(status_code=500, detail="Unable to read run progress") from exc
+
+    if cost_reader is not None:
+        @app.get("/v1/costs/budget", response_model=BudgetResponse,
+                 dependencies=[Depends(authorize)])
+        def get_budget() -> BudgetResponse:
+            try:
+                return BudgetResponse.model_validate(cost_reader.get_budget())
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500, detail="Unable to read cost budget"
+                ) from exc
+
+        @app.get("/v1/runs/{run_id}/cost", response_model=RunCostResponse,
+                 dependencies=[Depends(authorize)])
+        def get_run_cost(run_id: str) -> RunCostResponse:
+            try:
+                cost = cost_reader.get_run_cost(run_id)
+                if cost is None:
+                    raise HTTPException(status_code=404, detail="Run cost not found")
+                return RunCostResponse.model_validate(cost)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=500, detail="Unable to read run cost"
+                ) from exc
 
     if resume_runner is not None:
         @app.post("/v1/runs/{run_id}/resume", response_model=RunResponse,

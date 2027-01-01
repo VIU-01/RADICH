@@ -104,13 +104,17 @@ class M17AgentRepository:
 class M17AgentRunner:
     """Recoverable opt-in executor; authorization never comes from HTTP payloads."""
 
-    def __init__(self, repository: M17AgentRepository, *, grant_skill: bool = False):
+    def __init__(self, repository: M17AgentRepository, *, grant_skill: bool = False,
+                 components_builder=None):
         if not isinstance(repository, M17AgentRepository):
             raise TypeError("repository must be M17AgentRepository")
         if type(grant_skill) is not bool:
             raise TypeError("grant_skill must be an explicit boolean")
         self.repository = repository
         self.grant_skill = grant_skill
+        if components_builder is not None and not callable(components_builder):
+            raise TypeError("components_builder must be callable")
+        self.components_builder = components_builder
 
     def run(self, run_id: str, initial_payloads: Any):
         return self._execute(run_id, initial_payloads, create=True)
@@ -161,8 +165,10 @@ class M17AgentRunner:
                     if stored is not None:
                         return stored
 
-                graph, handlers = build_m17_components(
-                    run_id, grant_skill=self.grant_skill
+                graph, handlers = (
+                    build_m17_components(run_id, grant_skill=self.grant_skill)
+                    if self.components_builder is None
+                    else self.components_builder(run_id)
                 )
                 result = RecoverableScheduler(
                     graph, handlers, PostgresCheckpointStore(conn)
