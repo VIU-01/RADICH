@@ -1,71 +1,59 @@
-# M19.2 — Primer nodo LLM OpenAI (propuesta experimental)
+# M19.2 — Primer LLM OpenAI y control de costes (experimental)
 
-**Estado:** rama de desarrollo; NO fusionada, NO desplegada, sin llamadas reales ni costes confirmados.
+**Estado 01/01/2027:** PR #21 en rama, NO fusionada, NO instalada en VPS; 0 llamadas facturables realizadas en este desarrollo. Los controles de precio están implementados en la rama, pendientes de integración y revisión CI.
 
-## Objetivo y aislamiento
+## Alcance técnico
 
-El primer proveedor será OpenAI mediante la **Responses API** y el SDK Python opcional.
-Un contrato `LLMAdapter.generate(text)` separa el DAG del proveedor; la primera
-implementación es `OpenAIResponsesAdapter`. No se sustituyen M15, la aplicación
-A01 simulada, sus contenedores, contraseñas o bases de datos actuales.
+- DAG aislado: `extract -> agent_a01_llm`, protegido por permiso servidor `llm.openai.generate` y política M11.
+- Adaptador neutral `LLMAdapter.generate(text)` y primera implementación `OpenAIResponsesAdapter` mediante Responses API. SDK opcional `openai>=3,<4`.
+- Una llamada sin streaming: `store=False`, `tools=[]`, instrucciones fijas, modelo solo del servidor, máximo 256 tokens de salida, timeout 20 segundos y 0 reintentos SDK. Texto máximo 10.000 caracteres.
+- A01 simulado y M15 conservan sus rutas, bases, contenedores y comportamiento. La fábrica `radich.agents.llm_testing_deployment:build_app` solo se habilita con `RADICH_M19_LLM_TESTING_ENABLED=yes`.
+- La base PostgreSQL M19 debe ser distinta de las bases de M15 y A01. No hay Compose M19 ni despliegue autorizado.
 
-DAG experimental: `extract -> agent_a01_llm`. El segundo nodo está protegido
-por permiso **llm.openai.generate** de M11, concedido exclusivamente por el servidor.
-A01 simulado conserva `extract -> agent_a01` sin ninguna llamada de red.
+## Control económico implementado (USD)
 
-## Comportamiento implementado en esta rama
+`src/radich/integrations/costs.py` incorpora:
 
-- Una llamada no-streaming a `client.responses.create` con `store=False`,
-  `tools=[]`, instrucciones fijas y modelo seleccionado por el servidor.
-- Rechazo de entrada vacía o de más de 10.000 caracteres.
-- Límite de salida de 256 tokens por defecto, tiempo de espera 20 s y 0 reintentos
-  en el SDK. Son límites de petición, **no un presupuesto monetario**.
-- Token usage (entrada/salida) y respuesta del modelo forman parte del resultado
-  del nodo, sujeto a la persistencia habitual del Core; no se registran secretos.
-- Errores del proveedor tratados sin revelar cuerpos de respuesta o claves.
-- Factoría opt-in `radich.agents.llm_testing_deployment:build_app`, desactivada
-  salvo `RADICH_M19_LLM_TESTING_ENABLED=yes`. Las credenciales específicas
-  `RADICH_M19_*` **no** recurren a las variables existentes de M15/A01.
-- Instalación futura del complemento: `pip install '.[llm,api,postgres]'`.
-  No se ha cambiado el Dockerfile ni el Compose vigente.
+1. **Tarifas explícitas** `TokenRates`: USD por un millón de tokens de entrada/salida. Debe configurarse una tarifa verificada del modelo elegido; no hay precios inventados ni una lista automática de proveedores.
+2. **Límites** `BudgetCaps`: máximo por `run_id` y presupuesto agregado por mes UTC. Cada solicitud reserva previamente el importe estimado con una transacción PostgreSQL y bloqueo de fila mensual (protege frente a solicitudes concurrentes).
+3. **Bloqueo previo** `CostGuard`: el permiso LLM ya no permite llamar sin un guard de costes; si la reserva falla, no se hace la llamada. Cada `run_id` solo puede reservar una vez, incluso tras caída/reinicio.
+4. **Liquidación**: se registra consumo de tokens entregado por OpenAI y coste estimado en USD con `Decimal`. Se conservan datos en las tablas `radich_llm_months` y `radich_llm_calls` del PostgreSQL M19. Las reservas consumen el saldo mensual hasta liquidarse o reconciliarse manualmente.
+5. **Incertidumbre**: ante error de proveedor, uso de tokens incompleto, fallo de contabilidad o caída de proceso se retiene la reserva (estado `UNCERTAIN` o `RESERVED`). Se prohíbe reejecutar automáticamente ese mismo `run_id`; la verificación y conciliación son operaciones manuales locales.
+6. **Consulta de consumo**: endpoints exclusivos del servicio opt-in M19, autenticados con `X-API-Key`:
+   - `GET /v1/costs/budget`: mes UTC, moneda USD, máximo, gastado, retenido, disponible, alerta `OK / NEAR_LIMIT / BLOCKED`.
+   - `GET /v1/runs/{run_id}/cost`: modelo, estado `RESERVED / UNCERTAIN / SETTLED / RECONCILED`, tokens y cargo estimado. No exponen secretos, entradas ni respuestas del modelo.
 
-## Condiciones antes de cualquier prueba con la API real
+## Configuración privada obligatoria para M19
 
-1. Crear un servicio y base PostgreSQL **separados**, sin compartir el DSN ni
-   contraseñas de M15/A01; especificar expresamente la configuración de red.
-2. Elegir modelo OpenAI disponible y con facturación habilitada, validar tarifa
-   y límites de gasto en el proyecto de OpenAI. Usar solo texto sintético.
-3. Configurar, exclusivamente en el servidor, `RADICH_M19_DATABASE_URL`,
-   `RADICH_M19_API_KEY`, `RADICH_M19_OPENAI_API_KEY` y
-   `RADICH_M19_OPENAI_MODEL`, además de la bandera de testing. Nunca
-   subir claves, .env, dumps, respuestas sensibles ni datos reales a Drive/Git.
-4. Ejecutar CI primero; después revisión y autorización expresa de merge.
-   **No desplegar automáticamente** ni tocar M15. Despliegue posterior por
-   PuTTY, con pruebas de aislamiento y salud antes de darlo por aceptado.
+Variables independientes y exclusivas del servicio experimental:
 
-## Límites y riesgos conocidos
+```text
+RADICH_M19_LLM_TESTING_ENABLED=yes
+RADICH_M19_DATABASE_URL=<DSN privado de PostgreSQL M19>
+RADICH_M19_API_KEY=<clave privada distinta de M15/A01>
+RADICH_M19_OPENAI_API_KEY=<clave del proyecto OpenAI>
+RADICH_M19_OPENAI_MODEL=<modelo verificado>
+RADICH_M19_INPUT_USD_PER_1M=<tarifa USD entrada por 1M>
+RADICH_M19_OUTPUT_USD_PER_1M=<tarifa USD salida por 1M>
+RADICH_M19_MAX_RUN_USD=<presupuesto USD por ejecución>
+RADICH_M19_MAX_MONTH_USD=<presupuesto USD mensual>
+```
 
-- Las pruebas automatizadas usan clientes falsos; no confirman conectividad,
-  facturación, calidad del modelo o salida de red desde el VPS.
-- `store=False` evita almacenar la respuesta como objeto persistente de la
-  API, pero no equivale a una garantía global de cero retención de datos.
-- RADICH sí guarda entradas y salidas/checkpoints en su propia PostgreSQL.
-- Un crash tras recibir la respuesta pero antes de persistir checkpoint puede
-  ocasionar una **segunda llamada facturable** al reanudar; no se garantiza
-  exactly-once para efectos externos.
-- La medida de tokens no equivale a coste exacto; tarifas y tokens de
-  razonamiento/otros conceptos requieren conciliación con el proveedor.
-- No hay UI, HTTPS público, herramientas externas ni autonomía; sigue siendo
-  sandbox y requiere aprobación de pruebas reales.
+No incluir claves reales en GitHub, Drive o chat. No habilitar la bandera sin base separada, tarifas reales verificadas, límites aprobados y pruebas satisfactorias. Si el presupuesto mensual ya contiene registros, cambiar su máximo desde configuración provoca un bloqueo seguro de nuevas reservas; exige conciliación operativa.
 
-## Pruebas de aceptación antes de fusionar
+## Limitaciones importantes
 
-- Tests unitarios: llamada Responses acotada y sin tools; sin permiso no se llama
-  al adaptador; configuración fail-closed; errores sanitizados y uso de tokens.
-- CI de GitHub completa, revisión del diff, ninguna regresión sobre M15/A01.
-- Una prueba de red real se planificará **después**, con claves privadas,
-  presupuesto acotado y despliegue específico aprobado.
+- **No constituye una barrera absoluta a toda la facturación de OpenAI.** El precontrol reserva un límite local conservador a partir de bytes UTF-8, instrucciones y máximos de salida; los tokens realmente facturados, precios actualizados, recargos, otros servicios y diferencias contables pueden generar desviaciones. Incluso un cargo real superior a la reserva se registra y bloquea solicitudes posteriores. Aplicar además los límites/alertas disponibles del proveedor y auditar la factura.
+- Las entradas en caché se contabilizan conservadoramente a tarifa estándar. No hay conversión automática a euros, impuestos ni cálculo de costes por herramientas/modelos multimodales.
+- Un proceso que cae después de liquidar el coste pero antes del checkpoint no debe relanzar el proveedor: queda bloqueado para revisión manual; no se promete `exactly-once` ni recuperación autónoma de ese caso.
+- El código y las pruebas automáticas de la PR utilizan clientes ficticios, **no** verifican conexión, facturación, salida de red ni calidad de OpenAI. Solo hay pruebas del sandbox M19.1 anterior.
+- `store=False` no supone garantía de cero retención del proveedor; RADICH sí conserva entradas/salidas propias en PostgreSQL. Evitar datos personales o confidenciales en el sandbox.
 
-Referencias: https://platform.openai.com/docs/api-reference/responses ,
-https://platform.openai.com/docs/quickstart ,
-https://github.com/VIU-01/RADICH .
+## Criterios de aceptación para la PR
+
+- Pruebas unitarias sin red: cálculos decimales, límites, denegación sin guard, bloqueo previo a la llamada, registro de tokens, error incierto y ausencia de reintentos automáticos.
+- Pruebas PostgreSQL reales en CI (base de pruebas): límites concurrentes por mes, bloqueo ante duplicados, liquidación, reserva retenida y reconciliación manual.
+- Comprobación de endpoints de costes autenticados, ausentes en M15/A01.
+- CI verde, revisión del diff y autorización explícita para fusionar. Posterior servicio M19 en un Compose nuevo independiente, instalado por PuTTY y con aprobación adicional de cualquier llamada real/facturable.
+
+**Referencias:** https://github.com/VIU-01/RADICH/pull/21 · https://platform.openai.com/docs/api-reference/responses · https://platform.openai.com/docs/quickstart
